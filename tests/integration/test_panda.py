@@ -179,6 +179,24 @@ def test_ik_rejects_outside_workspace_and_unreachable(env):
     np.testing.assert_array_equal(result.qpos, env.initial_qpos)  # seed returned, never applied
 
 
+def test_ik_soft_limit_overshoot_holds_clipped_seed(env):
+    ik = PandaIK(env.model, env.config, task_origin=env.offset)
+    joint = 3
+    target = ik.forward(env.initial_qpos)
+    near = env.initial_qpos.copy()
+    near[joint] = ik.limits[joint, 1] + 0.00023
+    result = ik.solve(target, near)
+    assert result.reason != "measured_beyond_soft_stop"
+    assert np.all(result.qpos <= ik.limits[:, 1] + 1e-9)
+    assert np.all(result.qpos >= ik.limits[:, 0] - 1e-9)
+    far = env.initial_qpos.copy()
+    far[joint] = ik.limits[joint, 1] + 0.010355
+    result = ik.solve(target, far)
+    assert not result.accepted
+    assert result.reason == "measured_beyond_soft_stop"
+    assert result.qpos[joint] == pytest.approx(ik.limits[joint, 1])
+
+
 def test_adapter_zero_delta_holds_tcp(env):
     obs, _ = env.reset(seed=0)
     adapter = PandaCartesianActionAdapter(env)
@@ -315,8 +333,11 @@ def test_ik_seed_a_few_ulp_past_a_joint_limit_is_clipped_not_fatal(env):
     T = ik.forward(env.initial_qpos)
     result = ik.solve(T, seed)  # must not raise
     assert result.qpos[3] >= ik.limits[3, 0]
-    with pytest.raises(ValueError):
-        ik.solve(T, np.where(np.arange(7) == 3, ik.limits[3, 0] - 0.01, seed))
+    overshot = seed.copy()
+    overshot[3] = ik.limits[3, 0] - 0.01
+    hold = ik.solve(T, overshot)
+    assert not hold.accepted and hold.reason in ("measured_beyond_soft_stop", "collision")
+    np.testing.assert_array_equal(hold.qpos, np.clip(overshot, *ik.limits.T))
     # End to end: drive joint4 onto its lower limit, as the IK does for near-base targets, then
     # tick the adapter with a zero delta; it must count (or accept) rather than raise.
     env.reset(seed=0)

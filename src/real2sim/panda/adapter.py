@@ -49,7 +49,7 @@ class IKResult:
     reason: str  # accepted | outside_workspace | joint_limit | residual_rejected | collision
 
 
-SEED_LIMIT_TOLERANCE_RAD = 1e-3  # live qpos may sit a few ULP (or soft-limit overshoot) past a limit
+SEED_LIMIT_TOLERANCE_RAD = 1e-3  # clip and solve within this; further overshoot is a hold
 
 
 class PandaIK:
@@ -77,6 +77,7 @@ class PandaIK:
         if len(config["joint_names"]) != N_ARM:
             raise ValueError("PandaIK expects seven arm joints")
         ids = np.array([model.joint(name).id for name in config["joint_names"]])
+        self.finger_qadr = model.jnt_qposadr[[model.joint(name).id for name in ("finger_joint1", "finger_joint2")]]
         self.qadr = model.jnt_qposadr[ids]
         self.vadr = model.jnt_dofadr[ids]
         self.limits = model.jnt_range[ids].copy()
@@ -102,8 +103,7 @@ class PandaIK:
             raise ValueError("FK expects seven finite native joint radians")
         self.data.qpos[self.qadr] = qpos
         if finger_opening is not None:
-            for name in ("finger_joint1", "finger_joint2"):
-                self.data.qpos[self.model.jnt_qposadr[self.model.joint(name).id]] = finger_opening / 2
+            self.data.qpos[self.finger_qadr] = finger_opening / 2
         # Keep contacts/Jacobians current without solving dynamics for each IK probe.
         mujoco.mj_fwdPosition(self.model, self.data)
         return make_T(self.data.site_xmat[self.site].reshape(3, 3),
@@ -114,8 +114,7 @@ class PandaIK:
         opening = float(finger_opening)
         if not np.isfinite(opening) or opening < 0:
             raise ValueError("finger_opening must be a finite nonnegative total opening in metres")
-        for name in ("finger_joint1", "finger_joint2"):
-            self.data.qpos[self.model.jnt_qposadr[self.model.joint(name).id]] = opening / 2
+        self.data.qpos[self.finger_qadr] = opening / 2
 
     def _penetrates(self) -> bool:
         """Robot penetrating the table/bowl or itself beyond tolerance (ball contact tolerated)."""
@@ -134,22 +133,31 @@ class PandaIK:
         fingers for the penetration check (``None`` keeps the data's current finger pose).
 
         A seed within ``SEED_LIMIT_TOLERANCE_RAD`` outside a joint limit is clipped onto the
-        limit (the live arm routinely sits a few ULP past a limit after a clipped solution);
-        anything further out is a caller error. On rejection ``qpos`` is that clipped seed.
+        limit (the live arm routinely sits a few ULP past a limit after a clipped solution).
+        A larger finite overshoot does not raise: the measured pose is checked for penetration
+        and the result holds the clipped seed with reason ``measured_beyond_soft_stop`` (or
+        ``collision`` when that pose already penetrates). On rejection ``qpos`` is that clipped seed.
         """
         target, seed = np.asarray(target, dtype=float), np.asarray(seed, dtype=float)
         if target.shape != (4, 4) or not np.all(np.isfinite(target)) or \
                 not np.allclose(target[3], [0, 0, 0, 1]) or not is_rotation(target[:3, :3]):
             raise ValueError("IK target must be a finite proper 4x4 transform")
-        if seed.shape != (N_ARM,) or not np.all(np.isfinite(seed)) or \
-                np.any(seed < self.limits[:, 0] - SEED_LIMIT_TOLERANCE_RAD) or \
-                np.any(seed > self.limits[:, 1] + SEED_LIMIT_TOLERANCE_RAD):
+        if seed.shape != (N_ARM,) or not np.all(np.isfinite(seed)):
             raise ValueError("IK seed must be seven finite radians inside the joint limits")
-        seed = np.clip(seed, self.limits[:, 0], self.limits[:, 1])
+        clipped = np.clip(seed, self.limits[:, 0], self.limits[:, 1])
+        beyond = (np.any(seed < self.limits[:, 0] - SEED_LIMIT_TOLERANCE_RAD)
+                  or np.any(seed > self.limits[:, 1] + SEED_LIMIT_TOLERANCE_RAD))
         if finger_opening is not None:
             self.set_finger_opening(finger_opening)
         cfg = self.config
         p_t, R_t = target[:3, 3], target[:3, :3]
+        if beyond:
+            measured = self.forward(seed)
+            position_error = float(np.linalg.norm(p_t - measured[:3, 3]))
+            orientation_error = float(np.linalg.norm(log_so3(R_t @ measured[:3, :3].T)))
+            reason = "collision" if self._penetrates() else "measured_beyond_soft_stop"
+            return IKResult(clipped.copy(), False, position_error, orientation_error, 0, reason)
+        seed = clipped
         if np.any(p_t < self.workspace[0]) or np.any(p_t > self.workspace[1]):
             T = self.forward(seed)
             return IKResult(seed.copy(), False, float(np.linalg.norm(p_t - T[:3, 3])),
